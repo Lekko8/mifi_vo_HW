@@ -1,10 +1,9 @@
 name: CI/CD
 
 # Триггеры:
-#  - push в main            -> сборка, тесты, артефакт, сборка и публикация Docker-образа
-#  - push тега v*.*.*        -> то же самое + семантические теги образа (1.2.3, 1.2)
-#  - pull_request в main     -> сборка, тесты и артефакт (без публикации образа)
-#  - ручной запуск из UI
+#  push в main или тег v*.*.* -> полный пайплайн: безопасность, тесты, образ, публикация, деплой
+#  pull_request в main        -> безопасность, unit-тесты, сборка образа и E2E (без публикации и деплоя)
+#  workflow_dispatch          -> ручной запуск полного пайплайна (например, повторный деплой)
 on:
   push:
     branches: [main]
@@ -13,12 +12,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Минимально необходимые права для всего workflow
 permissions:
   contents: read
 
-# Новый запуск в той же ветке отменяет предыдущий, но только для pull request:
-# на main прерывать публикацию образа не нужно.
+# Новый запуск в той же ветке отменяет предыдущий только для pull request:
+# публикацию образа и деплой на main прерывать нельзя.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -29,62 +27,228 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # ---------------------------------------------------------------- ДЗ 1
-  build-and-test:
-    name: Build & test
+  # ============================================================================
+  # 1. Поиск секретов в репозитории и истории коммитов (Gitleaks)
+  # ============================================================================
+  secrets-scan:
+    name: Security / Secret scanning (Gitleaks)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Set up JDK 21 with Maven cache
-        uses: actions/setup-java@v4
+      - name: Install Gitleaks CLI
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+
+      - name: Scan repository and history for secrets
+        run: |
+          gitleaks git . --redact --no-banner \
+            --report-format sarif --report-path gitleaks.sarif
+
+      - name: Publish scan summary
+        if: always()
+        run: |
+          {
+            echo "### Secret scanning (Gitleaks)"
+            if [ -f gitleaks.sarif ]; then
+              echo "Findings: $(jq '[.runs[]?.results[]?] | length' gitleaks.sarif)"
+            else
+              echo "SARIF report was not produced"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Gitleaks SARIF to code scanning
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Upload Gitleaks report
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-secrets-gitleaks
+          path: gitleaks.sarif
+          retention-days: 14
+
+  # ============================================================================
+  # 2. SAST: статический анализ исходного кода (CodeQL, Java)
+  # ============================================================================
+  sast-codeql:
+    name: Security / SAST (CodeQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK with Maven cache
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
           cache: maven
 
-      - name: Build project and run tests
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: manual
+          queries: security-extended
+
+      - name: Build project for CodeQL
+        run: mvn -B -ntp -DskipTests package
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:java-kotlin
+
+  # ============================================================================
+  # 3. SCA: анализ зависимостей на уязвимости (Trivy, fs scan)
+  # ============================================================================
+  sca-trivy:
+    name: Security / SCA (Trivy fs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Scan dependencies with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: sarif
+          output: trivy-sca.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Publish scan summary
+        if: always()
+        run: |
+          {
+            echo "### Dependency scan (Trivy SCA)"
+            if [ -f trivy-sca.sarif ]; then
+              echo "Findings (HIGH/CRITICAL, fixable): $(jq '[.runs[]?.results[]?] | length' trivy-sca.sarif)"
+            else
+              echo "SARIF report was not produced"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Trivy SCA SARIF to code scanning
+        if: always() && hashFiles('trivy-sca.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-sca.sarif
+          category: trivy-sca
+
+      - name: Upload Trivy SCA report
+        if: always() && hashFiles('trivy-sca.sarif') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-sca-trivy
+          path: trivy-sca.sarif
+          retention-days: 14
+
+  # ============================================================================
+  # 4. Сборка и unit-тесты (Maven, Surefire)
+  # ============================================================================
+  build-and-test:
+    name: Build & unit tests (Maven)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK with Maven cache
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Compile and run unit tests
         run: mvn -B -ntp verify
 
+      - name: Publish test summary
+        if: always()
+        run: |
+          {
+            echo "### Unit tests (Surefire)"
+            echo '```'
+            grep -h "Tests run:" target/surefire-reports/*.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: task-tracker-jar-${{ github.sha }}
           path: target/task-tracker-*.jar
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload test reports
+      - name: Upload unit test reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: surefire-reports-${{ github.sha }}
+          name: unit-test-reports-${{ github.sha }}
           path: target/surefire-reports/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 14
 
-  # ---------------------------------------------------------------- ДЗ 2
+  # ============================================================================
+  # 5. Docker-образ (multistage): сборка, сканирование, E2E-тесты, публикация в GHCR
+  # ============================================================================
   docker:
-    name: Docker build & push to GHCR
-    needs: build-and-test
-    # В pull request из форка токен только на чтение, поэтому образ не публикуем
-    if: github.event_name != 'pull_request'
+    name: Docker / Build, E2E & publish (GHCR)
+    needs: [secrets-scan, sast-codeql, sca-trivy, build-and-test]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: write
+      security-events: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Set up JDK with Maven cache (for E2E tests)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -92,30 +256,230 @@ jobs:
 
       - name: Extract Docker metadata (tags and labels)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=sha,format=short
             type=ref,event=branch
+            type=ref,event=pr
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+      - name: Build Docker image (multistage Dockerfile)
+        id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
-          push: true
+          push: false
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Publish image tags to job summary
+      - name: Resolve local image reference
+        id: image
+        run: echo "ref=${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]'):sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Scan image with Trivy (optional)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.image.outputs.ref }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Upload Trivy image SARIF to code scanning
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Upload Trivy image report
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: security-trivy-image
+          path: trivy-image.sarif
+          retention-days: 14
+
+      - name: Start application container for E2E tests
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
         run: |
-          echo "### Опубликованный образ" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          docker run -d --name task-tracker-e2e -p 8080:8080 "$IMAGE_REF"
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/actuator/health | grep -q '"status":"UP"'; then
+              echo "Application is healthy after ${attempt} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Application did not become healthy within 60 seconds"
+          docker logs task-tracker-e2e
+          exit 1
+
+      - name: Run E2E API tests against the built image
+        run: mvn -B -ntp -Pe2e verify -De2e.baseUrl=http://localhost:8080
+
+      - name: Collect container logs
+        if: always()
+        run: docker logs task-tracker-e2e > e2e-container.log 2>&1 || true
+
+      - name: Upload E2E test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-test-reports-${{ github.sha }}
+          path: |
+            target/failsafe-reports/
+            e2e-container.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Stop E2E container
+        if: always()
+        run: docker rm -f task-tracker-e2e || true
+
+      - name: Push image and tags to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "Pushing ${tag}"
+            docker push "${tag}"
+          done <<< "$TAGS"
+          {
+            echo "### Published image"
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # 6. Деплой опубликованного образа на удалённый сервер через Ansible
+  #    Включается переменной репозитория DEPLOY_ENABLED=true и секретами
+  #    DEPLOY_HOST / DEPLOY_USER / DEPLOY_PORT / DEPLOY_SSH_KEY.
+  # ============================================================================
+  deploy:
+    name: Deploy / Ansible to remote host
+    needs: [docker]
+    if: >-
+      vars.DEPLOY_ENABLED == 'true'
+      && github.event_name != 'pull_request'
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+      APP_PORT: ${{ vars.APP_PORT || '8080' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compute image reference
+        run: echo "IMAGE=${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]'):sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Install Ansible
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install --quiet --disable-pip-version-check ansible-core
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ansible/bin/ansible-playbook" --version
+
+      - name: Configure SSH access for Ansible
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${DEPLOY_PORT:-22}" -H "$DEPLOY_HOST" > ~/.ssh/known_hosts
+
+      - name: Deploy image with Ansible playbook
+        run: |
+          ansible-playbook -i "${DEPLOY_HOST}," ansible/deploy.yml \
+            --private-key ~/.ssh/deploy_key \
+            -u "$DEPLOY_USER" \
+            -e "ansible_port=${DEPLOY_PORT:-22}" \
+            -e "image=${IMAGE}" \
+            -e "app_port=${APP_PORT}" \
+            | tee ansible-deploy-1.log
+
+      - name: Repeat Ansible run to prove idempotency
+        run: |
+          ansible-playbook -i "${DEPLOY_HOST}," ansible/deploy.yml \
+            --private-key ~/.ssh/deploy_key \
+            -u "$DEPLOY_USER" \
+            -e "ansible_port=${DEPLOY_PORT:-22}" \
+            -e "image=${IMAGE}" \
+            -e "app_port=${APP_PORT}" \
+            | tee ansible-deploy-2.log
+
+          RECAP="$(grep -E 'changed=[0-9]+' ansible-deploy-2.log | tail -n 1)"
+          echo "Second run recap: ${RECAP}"
+          {
+            echo "### Ansible idempotency check (second run with the same parameters)"
+            echo '```'
+            echo "${RECAP}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if ! echo "${RECAP}" | grep -q 'changed=0'; then
+            echo "::error::Ansible playbook is not idempotent: ${RECAP}"
+            exit 1
+          fi
+
+      - name: Show running container on the remote host
+        run: |
+          ansible -i "${DEPLOY_HOST}," all -m ansible.builtin.command \
+            -a "docker ps --filter name=task-tracker" \
+            --private-key ~/.ssh/deploy_key \
+            -u "$DEPLOY_USER" \
+            -e "ansible_port=${DEPLOY_PORT:-22}"
+
+      - name: Verify deployed application over HTTP
+        run: |
+          BASE_URL="http://${DEPLOY_HOST}:${APP_PORT}"
+          echo "Checking ${BASE_URL}/actuator/health"
+          HEALTH="$(curl -fsS --retry 12 --retry-delay 5 --retry-connrefused "${BASE_URL}/actuator/health")"
+          echo "Health: ${HEALTH}"
+          echo "${HEALTH}" | grep -q '"status":"UP"'
+
+          CREATED="$(curl -fsS -X POST "${BASE_URL}/api/tasks" \
+            -H 'Content-Type: application/json' -d '{"title":"deploy smoke check"}')"
+          TASK_ID="$(printf '%s' "${CREATED}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+          echo "Created task #${TASK_ID} on the remote host"
+
+          curl -fsS -X PATCH "${BASE_URL}/api/tasks/${TASK_ID}" \
+            -H 'Content-Type: application/json' -d '{"done":true}' > /dev/null
+          curl -fsS -X DELETE "${BASE_URL}/api/tasks/${TASK_ID}" -o /dev/null
+
+          {
+            echo "### Remote deployment check"
+            echo '```'
+            echo "GET  ${BASE_URL}/actuator/health -> ${HEALTH}"
+            echo "POST ${BASE_URL}/api/tasks -> task #${TASK_ID} created, patched and deleted"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Ansible deployment logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-logs-${{ github.sha }}
+          path: ansible-deploy-*.log
+          if-no-files-found: warn
+          retention-days: 14

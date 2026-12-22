@@ -6,7 +6,9 @@
     <title>Task Tracker</title>
     <style>
         :root {
-            color-scheme: light dark;
+            /* Светлая схема принудительно: тёмная схема ОС делала текст в поле ввода
+               белым на белом фоне, а чекбоксы — почти чёрными квадратами. */
+            color-scheme: light;
             --accent: #2f6feb;
             --muted: #6b7280;
         }
@@ -54,6 +56,25 @@
             border-radius: 10px;
             font-size: 15px;
             background: #fff;
+            color: #111827;
+            caret-color: #111827;
+        }
+
+        input[type="text"]::placeholder {
+            color: #9ca3af;
+        }
+
+        input[type="text"]:focus {
+            outline: none;
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px rgba(47, 111, 235, 0.15);
+        }
+
+        input[type="checkbox"] {
+            width: 18px;
+            height: 18px;
+            accent-color: var(--accent);
+            cursor: pointer;
         }
 
         button {

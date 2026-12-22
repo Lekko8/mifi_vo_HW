@@ -14,3 +14,7 @@ Thumbs.db
 # Local runtime files
 *.log
 .env
+
+# Ansible: реальный inventory с адресами/пользователями не коммитим
+ansible/inventory.ini
+*.retry

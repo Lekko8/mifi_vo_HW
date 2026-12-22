@@ -19,6 +19,7 @@ Thumbs.db
 .gitignore
 .github/
 docs/
+ansible/
 *.md
 mvnw
 mvnw.cmd

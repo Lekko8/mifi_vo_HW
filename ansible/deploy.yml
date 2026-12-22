@@ -1,0 +1,118 @@
+---
+# Идемпотентный деплой Task Tracker на удалённый Linux-хост с Docker Engine.
+#
+# Playbook не использует внешних коллекций (только ansible.builtin), поэтому на сервере
+# достаточно Docker Engine и Python 3, а на runner'е — ansible-core.
+#
+# Параметры (передаются через -e при запуске из GitHub Actions):
+#   image     — полная ссылка на образ в registry, например
+#               ghcr.io/lekko8/mifi_vo_hw:sha-879f366
+#   app_port  — порт на хосте, который пробрасывается на 8080 контейнера (по умолчанию 8080)
+#
+# Логика идемпотентности:
+#   * образ скачивается только если его нет локально (тег = sha коммита, неизменяемый);
+#   * контейнер пересоздаётся только если его нет, либо он не запущен, либо отличается
+#     образ/проброшенный порт;
+#   * повторный запуск с теми же параметрами не выполняет ни одной изменяющей задачи
+#     (в recap второго запуска: changed=0), это проверяется в CI.
+- name: Deploy Task Tracker container
+  hosts: all
+  gather_facts: false
+
+  vars:
+    app_name: task-tracker
+    container_port: 8080
+    app_port: 8080
+    # Значение по умолчанию; в CI всегда передаётся -e image=<registry>/<repo>:sha-<commit>
+    image: "ghcr.io/lekko8/mifi_vo_hw:latest"
+
+  environment:
+    # Неинтерактивная SSH-сессия может иметь урезанный PATH — задаём его явно.
+    PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+
+  tasks:
+    - name: Check that Docker Engine is reachable
+      ansible.builtin.command:
+        argv: [docker, ps, --quiet]
+      changed_when: false
+
+    - name: Inspect existing container
+      ansible.builtin.command:
+        argv: [docker, container, inspect, "{{ app_name }}"]
+      register: container_inspect
+      changed_when: false
+      failed_when: false
+
+    - name: Check whether the image is already present locally
+      ansible.builtin.command:
+        argv: [docker, image, inspect, "{{ image }}"]
+      register: image_inspect
+      changed_when: false
+      failed_when: false
+
+    - name: Pull image from the registry
+      ansible.builtin.command:
+        argv: [docker, pull, "{{ image }}"]
+      when: image_inspect.rc != 0
+      changed_when: true
+
+    - name: Read current container state
+      ansible.builtin.set_fact:
+        container_exists: "{{ container_inspect.rc == 0 }}"
+        current_image: >-
+          {{ (container_inspect.stdout | from_json)[0].Config.Image
+             if container_inspect.rc == 0 else '' }}
+        current_running: >-
+          {{ (container_inspect.stdout | from_json)[0].State.Running
+             if container_inspect.rc == 0 else false }}
+        current_ports: >-
+          {{ ((container_inspect.stdout | from_json)[0].HostConfig.PortBindings | default({}, true))
+             if container_inspect.rc == 0 else {} }}
+
+    - name: Decide whether the container has to be recreated
+      ansible.builtin.set_fact:
+        recreate: >-
+          {{ (not container_exists)
+             or (current_image != image)
+             or (not (current_running | bool))
+             or ((app_port | string) not in
+                 (current_ports.get(container_port ~ '/tcp', [])
+                  | map(attribute='HostPort') | list)) }}
+
+    - name: Remove outdated container
+      ansible.builtin.command:
+        argv: [docker, rm, --force, "{{ app_name }}"]
+      when: container_exists and recreate
+      changed_when: true
+
+    - name: Start container from the published image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - --detach
+          - --name
+          - "{{ app_name }}"
+          - --restart
+          - unless-stopped
+          - --publish
+          - "{{ app_port }}:{{ container_port }}"
+          - "{{ image }}"
+      when: recreate
+      changed_when: true
+
+    - name: Wait until the application reports healthy
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/actuator/health"
+        status_code: 200
+      register: health
+      until: health.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Report deployment result
+      ansible.builtin.debug:
+        msg:
+          - "Image: {{ image }}"
+          - "Container: {{ app_name }} (recreated: {{ recreate | bool }})"
+          - "URL: http://{{ ansible_host | default(inventory_hostname) }}:{{ app_port }}"

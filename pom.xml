@@ -20,6 +20,8 @@
     <properties>
         <java.version>21</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- Базовый URL приложения для E2E-тестов (профиль e2e); переопределяется -De2e.baseUrl=... -->
+        <e2e.baseUrl>http://localhost:8080</e2e.baseUrl>
     </properties>
 
     <dependencies>
@@ -47,4 +49,37 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!--
+            Профиль E2E: подключает maven-failsafe-plugin, который запускает классы *IT
+            (сквозные сценарии) на фазе verify. Обычная сборка `mvn verify` профиль не
+            активирует, поэтому E2E-тесты не пытаются ходить в никуда.
+            Запуск: mvn -B -ntp -Pe2e verify (приложение уже должно быть запущено).
+        -->
+        <profile>
+            <id>e2e</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <e2e.baseUrl>${e2e.baseUrl}</e2e.baseUrl>
+                            </systemPropertyVariables>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
